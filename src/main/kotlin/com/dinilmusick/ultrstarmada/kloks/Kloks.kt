@@ -1,5 +1,13 @@
 package com.dinilmusick.ultrstarmada.kloks
 
+import com.dinilmusick.ultrstarmada.gut.GutError
+import com.dinilmusick.ultrstarmada.gut.GutResult
+import com.dinilmusick.ultrstarmada.gut.GutStrings
+import com.dinilmusick.ultrstarmada.gut.Semver
+import com.dinilmusick.ultrstarmada.gut.UrlValidator
+import com.dinilmusick.ultrstarmada.krnl.TelemetryController
+import com.dinilmusick.ultrstarmada.krnl.TelemetryLevel
+
 interface KeyValueStore {
     fun get(key: String): String?
     fun put(key: String, value: String)
@@ -104,11 +112,30 @@ data class AuthSession(
     fun isExpired(nowEpochMs: Long): Boolean = nowEpochMs >= expiresAtEpochMs
 }
 
-class AuthSessionManager(private val store: KeyValueStore) {
+class AuthSessionManager(
+    private val store: KeyValueStore,
+    private val telemetry: TelemetryController? = null
+) {
     fun saveSession(session: AuthSession) {
         store.put(KEY_TOKEN, session.token)
         store.put(KEY_ACCOUNT_ID, session.accountId)
         store.put(KEY_EXPIRES_AT, session.expiresAtEpochMs.toString())
+        telemetry?.record(
+            event = "kloks.auth.saved",
+            requiredLevel = TelemetryLevel.STANDARD,
+            attributes = mapOf("accountId" to session.accountId)
+        )
+    }
+
+    fun saveSessionChecked(session: AuthSession): GutResult<AuthSession> {
+        if (GutStrings.isBlankOrEmpty(session.token)) {
+            return GutResult.Err(GutError("INVALID_SESSION", "Session token must not be blank"))
+        }
+        if (GutStrings.isBlankOrEmpty(session.accountId)) {
+            return GutResult.Err(GutError("INVALID_SESSION", "Session accountId must not be blank"))
+        }
+        saveSession(session)
+        return GutResult.Ok(session)
     }
 
     fun currentSession(nowEpochMs: Long): AuthSession? {
@@ -116,7 +143,15 @@ class AuthSessionManager(private val store: KeyValueStore) {
         val accountId = store.get(KEY_ACCOUNT_ID) ?: return null
         val expiresAt = store.get(KEY_EXPIRES_AT)?.toLongOrNull() ?: return null
         val session = AuthSession(token, accountId, expiresAt)
-        return if (session.isExpired(nowEpochMs)) null else session
+        if (session.isExpired(nowEpochMs)) {
+            telemetry?.record(
+                event = "kloks.auth.expired",
+                requiredLevel = TelemetryLevel.DETAILED,
+                attributes = mapOf("accountId" to accountId)
+            )
+            return null
+        }
+        return session
     }
 
     fun isAuthenticated(nowEpochMs: Long): Boolean = currentSession(nowEpochMs) != null
@@ -125,6 +160,10 @@ class AuthSessionManager(private val store: KeyValueStore) {
         store.remove(KEY_TOKEN)
         store.remove(KEY_ACCOUNT_ID)
         store.remove(KEY_EXPIRES_AT)
+        telemetry?.record(
+            event = "kloks.auth.cleared",
+            requiredLevel = TelemetryLevel.STANDARD
+        )
     }
 
     private companion object {
@@ -149,39 +188,42 @@ sealed class UpdateCheckResult {
 }
 
 object UpdateChecker {
-    private val SEMVER_REGEX = Regex("^v?(\\d+)\\.(\\d+)\\.(\\d+)$")
-
-    fun check(currentVersion: String, manifest: AppUpdateManifest): UpdateCheckResult {
-        if (!manifest.downloadUrl.trim().lowercase().startsWith("https://")) {
-            return UpdateCheckResult.InvalidManifest("downloadUrl must use https://")
+    fun check(
+        currentVersion: String,
+        manifest: AppUpdateManifest,
+        telemetry: TelemetryController? = null
+    ): UpdateCheckResult {
+        when (val urlRes = UrlValidator.validateHttps(manifest.downloadUrl)) {
+            is GutResult.Err -> return UpdateCheckResult.InvalidManifest(urlRes.error.message)
+            is GutResult.Ok -> Unit
         }
-        val current = parseTriple(currentVersion)
-            ?: return UpdateCheckResult.InvalidManifest("Invalid currentVersion: $currentVersion")
-        val latest = parseTriple(manifest.latestVersion)
-            ?: return UpdateCheckResult.InvalidManifest("Invalid latestVersion: ${manifest.latestVersion}")
-        val minSupported = parseTriple(manifest.minSupportedVersion)
-            ?: return UpdateCheckResult.InvalidManifest("Invalid minSupportedVersion: ${manifest.minSupportedVersion}")
-
-        if (compareTriples(current, minSupported) < 0) {
-            return UpdateCheckResult.MandatoryUpdate(manifest)
+        val current = when (val res = Semver.parse(currentVersion)) {
+            is GutResult.Ok -> res.value
+            is GutResult.Err -> return UpdateCheckResult.InvalidManifest(res.error.message)
         }
-        if (compareTriples(current, latest) < 0) {
-            return UpdateCheckResult.OptionalUpdate(manifest)
+        val latest = when (val res = Semver.parse(manifest.latestVersion)) {
+            is GutResult.Ok -> res.value
+            is GutResult.Err -> return UpdateCheckResult.InvalidManifest(res.error.message)
         }
-        return UpdateCheckResult.UpToDate
-    }
+        val minSupported = when (val res = Semver.parse(manifest.minSupportedVersion)) {
+            is GutResult.Ok -> res.value
+            is GutResult.Err -> return UpdateCheckResult.InvalidManifest(res.error.message)
+        }
 
-    private fun parseTriple(raw: String): Triple<Int, Int, Int>? {
-        val m = SEMVER_REGEX.matchEntire(raw.trim()) ?: return null
-        val a = m.groupValues[1].toIntOrNull() ?: return null
-        val b = m.groupValues[2].toIntOrNull() ?: return null
-        val c = m.groupValues[3].toIntOrNull() ?: return null
-        return Triple(a, b, c)
-    }
-
-    private fun compareTriples(a: Triple<Int, Int, Int>, b: Triple<Int, Int, Int>): Int {
-        if (a.first != b.first) return a.first.compareTo(b.first)
-        if (a.second != b.second) return a.second.compareTo(b.second)
-        return a.third.compareTo(b.third)
+        val result = when {
+            current < minSupported -> UpdateCheckResult.MandatoryUpdate(manifest)
+            current < latest -> UpdateCheckResult.OptionalUpdate(manifest)
+            else -> UpdateCheckResult.UpToDate
+        }
+        telemetry?.record(
+            event = "kloks.update.checked",
+            requiredLevel = TelemetryLevel.DETAILED,
+            attributes = mapOf(
+                "current" to current.toString(),
+                "latest" to latest.toString(),
+                "result" to (result::class.simpleName ?: "Unknown")
+            )
+        )
+        return result
     }
 }
